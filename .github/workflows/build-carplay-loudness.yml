@@ -1,0 +1,145 @@
+name: Build CarPlay loudness hook
+
+run-name: "CarPlay loudness ${{ inputs.mod_ref }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      mod_ref:
+        description: "Версия мода (тег исходников GitHub)"
+        required: true
+        default: "MHI2Q-2026-12-13"
+        type: choice
+        options:
+          - "MHI2Q-2026-12-13"
+          - "MHI2Q-2026-12-19"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: carplay-loudness-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build libcarplay_hook.so
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      MOD_REPO: "https://github.com/luka-dev/mib2q-carplay-rgi.git"
+      TOOLCHAIN_REPO: "https://github.com/luka-dev/qnx65-armv7-toolchain.git"
+      TOOLCHAIN_TAG: "gcc15.3+gcc8.5+binutils2.47-go1.27.5-rust2026-12-15"
+      MOD_REF: ${{ inputs.mod_ref }}
+      DOCKER_BUILDKIT: "1"
+
+    steps:
+      - name: Check out this build repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          set -e
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/.ghcup \
+            /usr/lib/jvm \
+            /usr/share/swift \
+            /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            /usr/share/miniconda
+          sudo apt-get clean
+          docker system prune -af --volumes || true
+          df -h
+
+      - name: Select patch
+        run: |
+          case "$MOD_REF" in
+            MHI2Q-2026-12-13) echo "PATCH_FILE=loudness.patch" >> "$GITHUB_ENV" ;;
+            MHI2Q-2026-12-19) echo "PATCH_FILE=loudness_2026-12-19.patch" >> "$GITHUB_ENV" ;;
+            *) echo "Unknown MOD_REF: $MOD_REF" >&2; exit 1 ;;
+          esac
+
+      - name: Build QNX 6.5 armle-v7 toolchain image
+        run: |
+          set -e
+          git clone --depth 1 --filter=blob:none --sparse --branch "$TOOLCHAIN_TAG" "$TOOLCHAIN_REPO" toolchain
+          git -C toolchain sparse-checkout set --cone host-scripts sdp binutils gcc tools cross
+          cd toolchain
+          bash host-scripts/qnx-run.sh build 8.5
+          docker image inspect qnx65-armv7-toolchain:8.5 >/dev/null
+          cd ..
+          rm -rf toolchain
+          docker builder prune -af || true
+          docker image prune -f || true
+          docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+          df -h
+
+      - name: Clone mod and apply loudness patch
+        run: |
+          set -e
+          git clone --depth 1 --filter=blob:none --sparse --branch "$MOD_REF" "$MOD_REPO" mod
+          git -C mod sparse-checkout set --cone hook scripts apac_decoder wireless toolchain build common deploy
+          cd mod
+          git apply --check "../$PATCH_FILE"
+          git apply "../$PATCH_FILE"
+          git status --short
+          git diff --stat
+
+      - name: Build hook and APAC library
+        run: |
+          set -e
+          cd mod
+          QNX_TOOLCHAIN_VARIANT=8.5 bash scripts/build_hook.sh
+          test -s build/wireless/libcarplay_hook.so
+          test -s build/wireless/libcarplay_apac.so
+          strings build/wireless/libcarplay_hook.so | grep -q 'audio config: loudness enabled'
+          strings build/wireless/libcarplay_hook.so | grep -q 'audio loudness: QSA group'
+          mkdir -p ../out
+          cp build/wireless/libcarplay_hook.so ../out/
+          cp build/wireless/libcarplay_apac.so ../out/
+          cp "$GITHUB_WORKSPACE/loudness.env" ../out/carplay-loudness.env
+          {
+            echo "mod_ref=$MOD_REF"
+            echo "mod_commit=$(git rev-parse HEAD)"
+            echo "toolchain_tag=$TOOLCHAIN_TAG"
+            echo "built_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > ../out/BUILD_INFO.txt
+          cd ..
+          (cd out && sha256sum libcarplay_hook.so libcarplay_apac.so > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
+          sudo rm -rf mod
+          df -h
+
+      - name: Upload built libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: carplay-loudness-${{ inputs.mod_ref }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Add summary
+        if: always()
+        run: |
+          {
+            echo "## CarPlay loudness build"
+            echo
+            echo "- mod: $MOD_REF"
+            echo "- toolchain: $TOOLCHAIN_TAG"
+            echo "- result: ${{ job.status }}"
+            echo
+            if [ -f out/BUILD_INFO.txt ]; then cat out/BUILD_INFO.txt; fi
+            if [ -f out/SHA256SUMS.txt ]; then
+              echo
+              echo '```'
+              cat out/SHA256SUMS.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
