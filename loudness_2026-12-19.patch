@@ -1,0 +1,856 @@
+--- a/hook/audio/audio_hook.c
++++ b/hook/audio/audio_hook.c
+@@ -17,6 +17,8 @@
+  * Copyright (c) 2026 LuKa (@LuKa_dev)
+  */
+ #include "audio_hook.h"
++#include "loudness.h"
++#include "loudness_qsa.h"
+ #include "apac_codec_loader.h"
+ #include "apap_crypto.h"
+ #include "buffered_wireless.h"
+@@ -231,6 +233,16 @@
+     uint32_t voiceGainQ13;         /* ann3/ann4 boost in Q13 (+5.0 dB = 14568) */
+     uint32_t micGainQ13;           /* mic2_dio optional gain in Q13 (default 8192 = 0 dB) */
+     spa_soundcheck_config_t soundCheck;
++    int loudness;
++    double loudnessLowDb;
++    double loudnessHighDb;
++    double loudnessLowHz;
++    double loudnessHighHz;
++    double loudnessFade;
++    double loudnessPower;
++    unsigned loudnessUpdateMs;
++    double loudnessVolumeOverride; /* <0 = read QSA subchannel volume */
++    int loudnessDebug;
+ } spa_audio_config_t;
+ 
+ static spa_audio_config_t spa_audio_config_value;
+@@ -254,6 +266,25 @@
+     return 0;
+ }
+ 
++static double spa_parse_double(const char *name, double fallback,
++                               double minimum, double maximum)
++{
++    const char *value = getenv(name);
++    char *end = 0;
++    double parsed;
++
++    if (!value || !value[0]) return fallback;
++    parsed = strtod(value, &end);
++    if (end == value || (end && *end)) {
++        LOG_WARN(LOG_MODULE, "audio config: invalid %s='%s'; using %.3f",
++                 name, value, fallback);
++        return fallback;
++    }
++    if (parsed < minimum) parsed = minimum;
++    if (parsed > maximum) parsed = maximum;
++    return parsed;
++}
++
+ static uint32_t spa_parse_mic_gain_q13(void)
+ {
+     const char *v = getenv(SPA_AUDIO_MIC_GAIN_DB_ENV);
+@@ -302,6 +333,16 @@
+     spa_audio_config_value.voiceGainQ13 = SPA_VOICE_GAIN_Q13_UNITY;
+     spa_audio_config_value.micGainQ13 = spa_parse_mic_gain_q13();
+     spa_soundcheck_default_config(&spa_audio_config_value.soundCheck);
++    spa_audio_config_value.loudness = 0;
++    spa_audio_config_value.loudnessLowDb = 8.0;
++    spa_audio_config_value.loudnessHighDb = 3.0;
++    spa_audio_config_value.loudnessLowHz = 100.0;
++    spa_audio_config_value.loudnessHighHz = 10000.0;
++    spa_audio_config_value.loudnessFade = 0.65;
++    spa_audio_config_value.loudnessPower = 1.5;
++    spa_audio_config_value.loudnessUpdateMs = 1000u;
++    spa_audio_config_value.loudnessVolumeOverride = -1.0;
++    spa_audio_config_value.loudnessDebug = 0;
+     if (!externalAmp) {
+         /* Keep format/rate improvements, but do not alter internal-amp PCM.
+          * This hardware veto also wins over old MMI settings or forced spatial
+@@ -319,6 +360,60 @@
+         spa_audio_config_value.soundCheck.enabled = 0;
+         return;
+     }
++    /* CarPlay-side loudness for aftermarket MOST converters (Trioma Valse
++     * etc.) whose DSP has no stock Audi Loudness.  Opt-in by env; the QSA
++     * subchannel volume is read by the media write path. */
++    spa_audio_config_value.loudness =
++        spa_parse_bool(SPA_AUDIO_LOUDNESS_ENV, &present);
++    if (spa_audio_config_value.loudness) {
++        const char *volumeOverride;
++        char *end = 0;
++        double parsed;
++
++        spa_audio_config_value.loudnessLowDb =
++            spa_parse_double(SPA_AUDIO_LOUDNESS_LOW_DB_ENV, 8.0, -18.0, 18.0);
++        spa_audio_config_value.loudnessHighDb =
++            spa_parse_double(SPA_AUDIO_LOUDNESS_HIGH_DB_ENV, 3.0, -18.0, 18.0);
++        spa_audio_config_value.loudnessLowHz =
++            spa_parse_double(SPA_AUDIO_LOUDNESS_LOW_HZ_ENV, 100.0, 20.0, 1000.0);
++        spa_audio_config_value.loudnessHighHz =
++            spa_parse_double(SPA_AUDIO_LOUDNESS_HIGH_HZ_ENV, 10000.0,
++                             2000.0, 16000.0);
++        spa_audio_config_value.loudnessFade =
++            spa_parse_double(SPA_AUDIO_LOUDNESS_FADE_ENV, 0.65, 0.0, 1.0);
++        spa_audio_config_value.loudnessPower =
++            spa_parse_double(SPA_AUDIO_LOUDNESS_POWER_ENV, 1.5, 0.1, 4.0);
++        spa_audio_config_value.loudnessUpdateMs =
++            (unsigned)spa_parse_double(SPA_AUDIO_LOUDNESS_UPDATE_MS_ENV,
++                                       1000.0, 100.0, 10000.0);
++        spa_audio_config_value.loudnessDebug =
++            spa_parse_bool(SPA_AUDIO_LOUDNESS_DEBUG_ENV, &present);
++        volumeOverride = getenv(SPA_AUDIO_LOUDNESS_VOLUME_ENV);
++        if (volumeOverride && volumeOverride[0]) {
++            parsed = strtod(volumeOverride, &end);
++            if (end != volumeOverride && (!end || !*end)) {
++                if (parsed < 0.0) parsed = 0.0;
++                if (parsed > 100.0) parsed = 100.0;
++                spa_audio_config_value.loudnessVolumeOverride = parsed / 100.0;
++            } else {
++                LOG_WARN(LOG_MODULE,
++                         "audio config: invalid %s='%s'; ignoring override",
++                         SPA_AUDIO_LOUDNESS_VOLUME_ENV, volumeOverride);
++            }
++        }
++        LOG_WARN(LOG_MODULE,
++                 "audio config: loudness enabled low=%.1fdB@%.0fHz "
++                 "high=%.1fdB@%.0fHz fade=%.2f power=%.2f qsaReadMs=%u%s",
++                 spa_audio_config_value.loudnessLowDb,
++                 spa_audio_config_value.loudnessLowHz,
++                 spa_audio_config_value.loudnessHighDb,
++                 spa_audio_config_value.loudnessHighHz,
++                 spa_audio_config_value.loudnessFade,
++                 spa_audio_config_value.loudnessPower,
++                 spa_audio_config_value.loudnessUpdateMs,
++                 spa_audio_config_value.loudnessVolumeOverride >= 0.0 ?
++                     " (volume override active)" : "");
++    }
+     /* Stereo upmix (buffered type 103 and realtime type 100) is always armed on
+      * the SCENE renderer; the user-facing MMI "CarPlay UpMix" menu controls
+      * OFF bypass vs active upmix levels (CMD_UPMIX / CMD_AUDIO_CFG). */
+@@ -5739,6 +5834,14 @@
+     uint64_t mic2ZeroReads;
+     int      mic2FirstReadLogged;
+     int      mic2FirstNonZeroLogged;
++    /* Volume-dependent CarPlay loudness (external MOST converter path). */
++    spa_loudness_state_t loudness;
++    spa_loudness_qsa_t loudnessQsa;
++    float loudnessVolume;
++    uint64_t loudnessLastReadNs;
++    int loudnessValid;
++    int loudnessVolumeLogged;
++    int loudnessErrorLogged;
+ } spa_pcm_sink_t;
+ 
+ static spa_pcm_sink_t spa_pcm_sink = {
+@@ -5748,6 +5851,103 @@
+     .writeFd = -1
+ };
+ 
++/* QSA volume is read from the media subchannel's mixer group.  This helper is
++ * called with ioLock held and the sink state lock released: the mixer open,
++ * snd_pcm_info/channel_info and snd_mixer_group_read are QSA IPC and must not
++ * run under the state mutex (the QSA write path itself follows the same rule). */
++static void spa_pcm_loudness_reset_locked(void)
++{
++    spa_loudness_reset(&spa_pcm_sink.loudness);
++    spa_loudness_qsa_reset_backoff(&spa_pcm_sink.loudnessQsa);
++    spa_pcm_sink.loudnessVolume = 0.0f;
++    spa_pcm_sink.loudnessLastReadNs = 0;
++    spa_pcm_sink.loudnessValid = 0;
++    spa_pcm_sink.loudnessVolumeLogged = 0;
++    spa_pcm_sink.loudnessErrorLogged = 0;
++}
++
++static void spa_pcm_loudness_apply(snd_pcm_t *handle, int32_t *pcm,
++                                   unsigned frames, unsigned channels,
++                                   int media)
++{
++    const spa_audio_config_t *config = spa_audio_config();
++    spa_loudness_params_t params;
++    double target;
++    uint64_t nowNs;
++    uint64_t intervalNs;
++
++    if (!media || !config->loudness || !pcm || !frames || !channels ||
++        channels > SPA_LOUDNESS_MAX_CHANNELS)
++        return;
++
++    if (config->loudnessVolumeOverride >= 0.0) {
++        target = config->loudnessVolumeOverride;
++        if (target < 0.0) target = 0.0;
++        if (target > 1.0) target = 1.0;
++    } else {
++        nowNs = spa_monotonic_ns();
++        intervalNs = (uint64_t)config->loudnessUpdateMs * 1000000ull;
++        if (!spa_pcm_sink.loudnessValid ||
++            !spa_pcm_sink.loudnessLastReadNs ||
++            nowNs - spa_pcm_sink.loudnessLastReadNs >= intervalNs) {
++            float volume = 0.5f;
++            int muted = 0, rawMin = 0, rawMax = 0, rawVolume = 0;
++            char group[40];
++            int result;
++
++            group[0] = 0;
++            result = spa_loudness_qsa_read(&spa_pcm_sink.loudnessQsa, handle,
++                                           nowNs, &volume, &muted, &rawMin,
++                                           &rawMax, &rawVolume, group,
++                                           sizeof(group));
++            spa_pcm_sink.loudnessLastReadNs = nowNs;
++            if (result == 0) {
++                float previous = spa_pcm_sink.loudnessVolume;
++                int wasValid = spa_pcm_sink.loudnessValid;
++
++                spa_pcm_sink.loudnessValid = 1;
++                spa_pcm_sink.loudnessVolume = volume;
++                if (!spa_pcm_sink.loudnessVolumeLogged) {
++                    spa_pcm_sink.loudnessVolumeLogged = 1;
++                    spa_pcm_sink.loudnessErrorLogged = 0;
++                    LOG_WARN(LOG_MODULE,
++                             "audio loudness: QSA group '%s' volume %d/%d..%d "
++                             "(norm %.3f mute=%d)",
++                             group, rawVolume, rawMin, rawMax,
++                             (double)volume, muted);
++                } else if (config->loudnessDebug &&
++                           (!wasValid || fabs(volume - previous) > 0.01)) {
++                    LOG_WARN(LOG_MODULE,
++                             "audio loudness: QSA group '%s' volume %d/%d..%d "
++                             "(norm %.3f mute=%d)",
++                             group, rawVolume, rawMin, rawMax,
++                             (double)volume, muted);
++                }
++            } else {
++                spa_pcm_sink.loudnessValid = 0;
++                if (!spa_pcm_sink.loudnessErrorLogged) {
++                    spa_pcm_sink.loudnessErrorLogged = 1;
++                    LOG_WARN(LOG_MODULE,
++                             "audio loudness: QSA mixer volume unavailable "
++                             "(rc=%d); loudness bypassed until it recovers",
++                             result);
++                }
++            }
++        }
++        if (!spa_pcm_sink.loudnessValid) return;
++        target = spa_pcm_sink.loudnessVolume;
++    }
++
++    params.lowGainDb = config->loudnessLowDb;
++    params.highGainDb = config->loudnessHighDb;
++    params.lowHz = config->loudnessLowHz;
++    params.highHz = config->loudnessHighHz;
++    params.fade = config->loudnessFade;
++    params.power = config->loudnessPower;
++    spa_loudness_process(&spa_pcm_sink.loudness, pcm, frames, channels,
++                         (unsigned)SPA_SR, target, &params);
++}
++
+ static int spa_sink_device_supports_voices(snd_pcm_t *handle, unsigned voices);
+ 
+ /* ---- realtime (type-100) media upmix ----------------------------------------
+@@ -7320,6 +7520,7 @@
+         spa_pcm_sink.sourceChannels = 0;
+         spa_pcm_sink.outputChannels = 0;
+         spa_pcm_sink.bufferedSilenced = 0;
++        spa_pcm_loudness_reset_locked();
+         spa_pcm_sink_reset_detached_clock_locked();
+     }
+     if (!spa_pcm_sink.handle) {
+@@ -7339,6 +7540,7 @@
+     if (!realClose) realClose = (spa_snd_close_t)dlsym(RTLD_NEXT, "snd_pcm_close");
+     result = realClose ? realClose(handle) : -1;
+     spa_rt_upmix_stop();
++    spa_loudness_qsa_close(&spa_pcm_sink.loudnessQsa);
+     spa_pcm_sink_release_cold_media_route();
+     spa_pcm_io_unlock();
+     LOG_WARN(LOG_MODULE,
+@@ -7628,6 +7830,8 @@
+         }
+         if (!realWrite)
+             realWrite = (spa_snd_write_t)dlsym(RTLD_NEXT, "snd_pcm_plugin_write");
++        spa_pcm_loudness_apply(handle, spa_pcm_sink.scratch,
++                               SPA_PCM_SINK_PERIOD_FRAMES, channels, 1);
+         written = spa_pcm_write_bounded(realWrite, handle, spa_pcm_sink.scratch,
+                                          bytes, channels, 1, 1);
+         if ((written == -EIO || written == -ETIMEDOUT) &&
+@@ -8188,6 +8392,7 @@
+     spa_pcm_sink.sourceChannels = channels;
+     spa_pcm_sink.outputChannels = channels;
+     spa_pcm_sink.expandedParams = 1;
++    spa_pcm_loudness_reset_locked();
+     spa_pcm_sink.detached = 1;
+     spa_pcm_sink.closeFlushSuppressed = 0;
+     spa_pcm_sink.closeFlushChannel = 0;
+@@ -8330,6 +8535,7 @@
+         spa_pcm_sink.sourceChannels = 0;
+         spa_pcm_sink.outputChannels = 0;
+         spa_pcm_sink.expandedParams = 0;
++        spa_pcm_loudness_reset_locked();
+         spa_pcm_sink.detached = 0;
+         spa_pcm_sink.closeFlushSuppressed = 0;
+         spa_pcm_sink.closeFlushChannel = 0;
+@@ -9131,7 +9337,7 @@
+     size_t bufferedFrames = 0;
+     enum spa_pcm_period_source periodSource;
+     ssize_t written;
+-    int useBridge, bufferedOwnsMedia, needsPrepare, writeError = 0;
++    int useBridge, mediaRoute, bufferedOwnsMedia, needsPrepare, writeError = 0;
+ #if ENABLE_STATE_TRACE
+     int traceFirstSuccessfulWrite = 0;
+     int traceQsaHealth = 0;
+@@ -9257,9 +9463,10 @@
+      * When a non-media stream (e.g. audio_type=2 alert/alarm on mpl5_dio_ent)
+      * owns the route, buffered type-103 must yield so the alert's own type-100
+      * stereo PCM plays instead of buffered music or pause silence. */
+-    bufferedOwnsMedia = !spa_media_route_nonmedia(&spa_pcm_sink.route) &&
++    mediaRoute = !spa_media_route_nonmedia(&spa_pcm_sink.route);
++    bufferedOwnsMedia = mediaRoute &&
+                         spa_buffered_pcm_playing_channels() == outputChannels;
+-    if (!bufferedOwnsMedia && spa_media_route_nonmedia(&spa_pcm_sink.route) &&
++    if (!bufferedOwnsMedia && !mediaRoute &&
+         spa_pcm_sink.route.epoch &&
+         spa_buffered_pcm_playing_channels() == outputChannels) {
+         spa_pcm_sink.bufferedSilenced = 1;
+@@ -9354,6 +9561,8 @@
+      * the state lock into the real plugin write.  ioLock keeps scratch and the
+      * handle stable until the call returns. */
+     pthread_mutex_unlock(&spa_pcm_sink.lock);
++    spa_pcm_loudness_apply(handle, spa_pcm_sink.scratch, frames,
++                           outputChannels, mediaRoute);
+     /* Physical QSA is configured natively for S32_LE (Q1.31 / 24-in-32), so
+      * libasound passes these samples straight through to deva-ctrl-qc without
+      * running a software S16->S32 conversion loop. */
+@@ -9803,6 +10012,7 @@
+             spa_pcm_sink.reclaimStage = SPA_PCM_RECLAIM_NONE;
+             spa_pcm_sink.sourceChannels = 0;
+             spa_pcm_sink.outputChannels = 0;
++            spa_pcm_loudness_reset_locked();
+             spa_pcm_sink_reset_detached_clock_locked();
+             spa_pcm_sink.coldOpenAttempts = 0;
+             spa_pcm_sink.coldOpenFailures = 0;
+@@ -9813,6 +10023,7 @@
+         pthread_mutex_unlock(&spa_pcm_sink.lock);
+         if (released) {
+             spa_rt_upmix_stop();
++            spa_loudness_qsa_close(&spa_pcm_sink.loudnessQsa);
+             spa_audio_format_notify(SPA_BUS_FMT_NONE);
+         }
+         LOG_INFO(LOG_MODULE, "audio sink: released %s handle=%p result=%d",
+--- a/hook/audio/audio_hook.h
++++ b/hook/audio/audio_hook.h
+@@ -73,6 +73,22 @@
+  * bit-exact bypass) with C1 soft-knee clipping protection above -2.5 dBFS. */
+ #define SPA_AUDIO_MIC_GAIN_DB_ENV     "AUDIO_MIC_GAIN_DB"
+ 
++/* CarPlay media tone compensation.  This is for cars whose external MOST
++ * amplifier was replaced by a converter/processor that has no stock Audi
++ * Loudness DSP.  The hook reads the QSA media-subchannel volume and applies
++ * a volume-dependent low/high shelf before sending PCM to MOST.
++ * Disabled by default; the installer/user enables it with AUDIO_LOUDNESS=1. */
++#define SPA_AUDIO_LOUDNESS_ENV              "AUDIO_LOUDNESS"
++#define SPA_AUDIO_LOUDNESS_LOW_DB_ENV       "AUDIO_LOUDNESS_LOW_DB"
++#define SPA_AUDIO_LOUDNESS_HIGH_DB_ENV      "AUDIO_LOUDNESS_HIGH_DB"
++#define SPA_AUDIO_LOUDNESS_LOW_HZ_ENV       "AUDIO_LOUDNESS_LOW_HZ"
++#define SPA_AUDIO_LOUDNESS_HIGH_HZ_ENV      "AUDIO_LOUDNESS_HIGH_HZ"
++#define SPA_AUDIO_LOUDNESS_FADE_ENV         "AUDIO_LOUDNESS_FADE"
++#define SPA_AUDIO_LOUDNESS_POWER_ENV        "AUDIO_LOUDNESS_POWER"
++#define SPA_AUDIO_LOUDNESS_UPDATE_MS_ENV    "AUDIO_LOUDNESS_UPDATE_MS"
++#define SPA_AUDIO_LOUDNESS_VOLUME_ENV       "AUDIO_LOUDNESS_VOLUME"
++#define SPA_AUDIO_LOUDNESS_DEBUG_ENV        "AUDIO_LOUDNESS_DEBUG"
++
+ /* Stereo-to-5.1 SCENE ambience renderer (stereo_upmix.h SPA_STEREO_UPMIX_SCENE,
+  * spec §18 item 6).  Always armed on both buffered type-103 and realtime
+  * type-100 media when 6-channel audio is enabled; user-facing bypass and level
+--- a/scripts/build_hook_common.sh
++++ b/scripts/build_hook_common.sh
+@@ -146,7 +146,8 @@
+           destination/dest_hook.c \
+           media/media_nav_hook.c decoder_optimize/decoder_optimize_hook.c main.c \
+           audio/spatial_downmix.c audio/apap_crypto.c audio/apap_lifecycle.c \
+-          audio/apac_codec_loader.c audio/aac_bridge.c audio/audio_hook.c audio/upmix_level.c \
++          audio/apac_codec_loader.c audio/aac_bridge.c audio/audio_hook.c \
++          audio/upmix_level.c audio/loudness.c audio/loudness_qsa.c \
+           wireless/stock210_abi.c wireless/wireless_hook.c wireless/media.c wireless/mainhigh_control.c \
+           wireless/iap_channel.c wireless/advertisement.c wireless/audio_codec.c wireless/audio_queue.c \
+           wireless/audio_stream.c wireless/mfi_file.c ../wireless/daemon/src/file_mfi.c \
+--- a/deploy/smartphone_integrator/carplay.env
++++ b/deploy/smartphone_integrator/carplay.env
+@@ -88,6 +88,23 @@
+ export AUDIO_SCENE_VOC_BLOB="$H/scene_masknet_v2.bin"
+ export AUDIO_SPATIAL_CODEC_LIB="$H/libcarplay_apac.so"
+ 
++# --- CarPlay media loudness (for aftermarket MOST converters) ---
++# The hook reads the QSA media-subchannel volume and applies a volume-dependent
++# low/high shelf before sending PCM to MOST.  Default 1 for this custom build
++# (Trioma Valse / aftermarket MOST converter).  Set 0 if the stock B&O/Bose
++# amplifier already applies its own Audi Loudness.
++export AUDIO_LOUDNESS="${AUDIO_LOUDNESS:-1}"
++export AUDIO_LOUDNESS_LOW_DB="${AUDIO_LOUDNESS_LOW_DB:-8.0}"
++export AUDIO_LOUDNESS_HIGH_DB="${AUDIO_LOUDNESS_HIGH_DB:-3.0}"
++export AUDIO_LOUDNESS_LOW_HZ="${AUDIO_LOUDNESS_LOW_HZ:-100}"
++export AUDIO_LOUDNESS_HIGH_HZ="${AUDIO_LOUDNESS_HIGH_HZ:-10000}"
++export AUDIO_LOUDNESS_FADE="${AUDIO_LOUDNESS_FADE:-0.65}"
++export AUDIO_LOUDNESS_POWER="${AUDIO_LOUDNESS_POWER:-1.5}"
++export AUDIO_LOUDNESS_UPDATE_MS="${AUDIO_LOUDNESS_UPDATE_MS:-1000}"
++export AUDIO_LOUDNESS_DEBUG="${AUDIO_LOUDNESS_DEBUG:-0}"
++# Optional test override: normalized 0..100; leave unset to read QSA.
++# export AUDIO_LOUDNESS_VOLUME=30
++
+ # --- Regional SDS behavior (written by installer; 1 on EU/ER trains to preserve ChoiceModel 324) ---
+ export SDS_EXT_RECOGNIZER=0
+ 
+--- /dev/null
++++ b/hook/audio/loudness.c
+@@ -0,0 +1,157 @@
++/* Volume-dependent low/high shelf loudness compensation. */
++#include "loudness.h"
++
++#include <math.h>
++#include <string.h>
++
++#define SPA_LOUDNESS_PI 3.14159265358979323846
++#define SPA_LOUDNESS_SMOOTH_SECONDS 0.35
++#define SPA_LOUDNESS_S32_FULL 2147483648.0
++
++static double spa_loudness_clamp(double value, double low, double high)
++{
++    if (value < low) return low;
++    if (value > high) return high;
++    return value;
++}
++
++/* RBJ low-shelf with S = 1.  Coefficients are normalized by a0. */
++static void spa_loudness_low_shelf(double frequency, double rate,
++                                   double gainDb, double *b0, double *b1,
++                                   double *b2, double *a1, double *a2)
++{
++    double w0, cosW0, sinW0, alpha, a, sqrtA, a0;
++
++    frequency = spa_loudness_clamp(frequency, 1.0, rate * 0.45);
++    w0 = 2.0 * SPA_LOUDNESS_PI * frequency / rate;
++    cosW0 = cos(w0);
++    sinW0 = sin(w0);
++    a = pow(10.0, gainDb / 40.0);
++    sqrtA = sqrt(a);
++    /* S = 1 => (A + 1/A) * (1/S - 1) + 2 == 2. */
++    alpha = sinW0 * sqrt(2.0) * 0.5;
++
++    a0 = (a + 1.0) + (a - 1.0) * cosW0 + 2.0 * sqrtA * alpha;
++    if (a0 == 0.0) {
++        *b0 = 1.0; *b1 = 0.0; *b2 = 0.0; *a1 = 0.0; *a2 = 0.0;
++        return;
++    }
++    *b0 = a * ((a + 1.0) - (a - 1.0) * cosW0 + 2.0 * sqrtA * alpha) / a0;
++    *b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0) / a0;
++    *b2 = a * ((a + 1.0) - (a - 1.0) * cosW0 - 2.0 * sqrtA * alpha) / a0;
++    *a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW0) / a0;
++    *a2 = ((a + 1.0) + (a - 1.0) * cosW0 - 2.0 * sqrtA * alpha) / a0;
++}
++
++/* RBJ high-shelf with S = 1.  Coefficients are normalized by a0. */
++static void spa_loudness_high_shelf(double frequency, double rate,
++                                    double gainDb, double *b0, double *b1,
++                                    double *b2, double *a1, double *a2)
++{
++    double w0, cosW0, sinW0, alpha, a, sqrtA, a0;
++
++    frequency = spa_loudness_clamp(frequency, 1.0, rate * 0.45);
++    w0 = 2.0 * SPA_LOUDNESS_PI * frequency / rate;
++    cosW0 = cos(w0);
++    sinW0 = sin(w0);
++    a = pow(10.0, gainDb / 40.0);
++    sqrtA = sqrt(a);
++    alpha = sinW0 * sqrt(2.0) * 0.5;
++
++    a0 = (a + 1.0) - (a - 1.0) * cosW0 + 2.0 * sqrtA * alpha;
++    if (a0 == 0.0) {
++        *b0 = 1.0; *b1 = 0.0; *b2 = 0.0; *a1 = 0.0; *a2 = 0.0;
++        return;
++    }
++    *b0 = a * ((a + 1.0) + (a - 1.0) * cosW0 + 2.0 * sqrtA * alpha) / a0;
++    *b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0) / a0;
++    *b2 = a * ((a + 1.0) + (a - 1.0) * cosW0 - 2.0 * sqrtA * alpha) / a0;
++    *a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cosW0) / a0;
++    *a2 = ((a + 1.0) - (a - 1.0) * cosW0 - 2.0 * sqrtA * alpha) / a0;
++}
++
++void spa_loudness_reset(spa_loudness_state_t *state)
++{
++    if (!state) return;
++    memset(state, 0, sizeof(*state));
++    state->smoothedVolume = 1.0; /* fail safe: no boost until a volume is known */
++    state->haveVolume = 0;
++}
++
++void spa_loudness_process(spa_loudness_state_t *state, int32_t *pcm,
++                          unsigned frames, unsigned channels, unsigned rate,
++                          double targetVolume,
++                          const spa_loudness_params_t *params)
++{
++    unsigned ch, frame;
++    double fadeScale, target, alpha, boost, lowGainDb, highGainDb;
++
++    if (!state || !pcm || !frames || !rate || !params ||
++        channels == 0 || channels > SPA_LOUDNESS_MAX_CHANNELS)
++        return;
++
++    if (state->channels != channels || state->rate != rate) {
++        spa_loudness_reset(state);
++        state->channels = channels;
++        state->rate = rate;
++    }
++
++    target = spa_loudness_clamp(targetVolume, 0.0, 1.0);
++    if (!state->haveVolume) {
++        state->smoothedVolume = target;
++        state->haveVolume = 1;
++    } else {
++        alpha = 1.0 - exp(-(double)frames /
++                          ((double)rate * SPA_LOUDNESS_SMOOTH_SECONDS));
++        alpha = spa_loudness_clamp(alpha, 0.0, 1.0);
++        state->smoothedVolume += (target - state->smoothedVolume) * alpha;
++    }
++
++    if (params->fade > 0.0)
++        fadeScale = (params->fade - state->smoothedVolume) / params->fade;
++    else
++        fadeScale = 0.0;
++    fadeScale = spa_loudness_clamp(fadeScale, 0.0, 1.0);
++    boost = (params->power > 0.0) ? pow(fadeScale, params->power) : fadeScale;
++
++    lowGainDb = params->lowGainDb * boost;
++    highGainDb = params->highGainDb * boost;
++    if (fabs(lowGainDb) < 0.0001) {
++        state->lowB0 = 1.0; state->lowB1 = 0.0; state->lowB2 = 0.0;
++        state->lowA1 = 0.0; state->lowA2 = 0.0;
++    } else {
++        spa_loudness_low_shelf(params->lowHz, (double)rate, lowGainDb,
++                               &state->lowB0, &state->lowB1, &state->lowB2,
++                               &state->lowA1, &state->lowA2);
++    }
++    if (fabs(highGainDb) < 0.0001) {
++        state->highB0 = 1.0; state->highB1 = 0.0; state->highB2 = 0.0;
++        state->highA1 = 0.0; state->highA2 = 0.0;
++    } else {
++        spa_loudness_high_shelf(params->highHz, (double)rate, highGainDb,
++                                &state->highB0, &state->highB1, &state->highB2,
++                                &state->highA1, &state->highA2);
++    }
++
++    for (frame = 0; frame < frames; frame++) {
++        for (ch = 0; ch < channels; ch++) {
++            double x = (double)pcm[frame * channels + ch] / SPA_LOUDNESS_S32_FULL;
++            double y = state->lowB0 * x + state->lowZ1[ch];
++            double z;
++
++            state->lowZ1[ch] = state->lowB1 * x - state->lowA1 * y +
++                               state->lowZ2[ch];
++            state->lowZ2[ch] = state->lowB2 * x - state->lowA2 * y;
++
++            z = state->highB0 * y + state->highZ1[ch];
++            state->highZ1[ch] = state->highB1 * y - state->highA1 * z +
++                                state->highZ2[ch];
++            state->highZ2[ch] = state->highB2 * y - state->highA2 * z;
++
++            z *= SPA_LOUDNESS_S32_FULL;
++            if (z > 2147483647.0) z = 2147483647.0;
++            else if (z < -2147483648.0) z = -2147483648.0;
++            pcm[frame * channels + ch] = (int32_t)z;
++        }
++    }
++}
+--- /dev/null
++++ b/hook/audio/loudness.h
+@@ -0,0 +1,59 @@
++/* Volume-dependent loudness compensation for CarPlay media.
++ *
++ * The stock MMI computes its Loudness curve in the sound-tuning layer and
++ * sends it to the stock amplifier as a control value.  When an aftermarket
++ * MOST converter (for example a Trioma Valse) replaces that amplifier, the
++ * converter receives the PCM but not the stock amplifier's Loudness DSP.
++ * This module applies an equivalent low/high shelf boost directly to the
++ * CarPlay media PCM before it reaches QSA/MOST.
++ *
++ * The boost fades to zero as the QSA volume approaches the configured fade
++ * point.  The caller supplies a normalized volume (0 = quietest, 1 = loudest).
++ * No QSA or MMI dependencies live here, so the DSP is host-testable.
++ */
++#ifndef SPA_LOUDNESS_H
++#define SPA_LOUDNESS_H
++
++#include <stdint.h>
++
++#define SPA_LOUDNESS_MAX_CHANNELS 8
++
++typedef struct {
++    /* Maximum shelf gains at the quietest volume.  Negative values cut. */
++    double lowGainDb;
++    double highGainDb;
++    double lowHz;
++    double highHz;
++    /* Normalized volume at which the boost is already zero. */
++    double fade;
++    /* Exponent applied to the fade position (1 = linear, >1 = gentler). */
++    double power;
++} spa_loudness_params_t;
++
++typedef struct {
++    double lowB0, lowB1, lowB2, lowA1, lowA2;
++    double highB0, highB1, highB2, highA1, highA2;
++    double lowZ1[SPA_LOUDNESS_MAX_CHANNELS];
++    double lowZ2[SPA_LOUDNESS_MAX_CHANNELS];
++    double highZ1[SPA_LOUDNESS_MAX_CHANNELS];
++    double highZ2[SPA_LOUDNESS_MAX_CHANNELS];
++    double smoothedVolume;
++    unsigned channels;
++    unsigned rate;
++    int haveVolume;
++} spa_loudness_state_t;
++
++void spa_loudness_reset(spa_loudness_state_t *state);
++
++/* Process interleaved S32_LE PCM in place.
++ *
++ * frames is the number of frames, channels the interleaved channel count
++ * (2, 6 or 8), rate the sample rate (48000 on the MHI2Q media sink), and
++ * targetVolume the normalized QSA volume.  The volume is smoothed across
++ * calls so a knob move does not step the shelf coefficients. */
++void spa_loudness_process(spa_loudness_state_t *state, int32_t *pcm,
++                          unsigned frames, unsigned channels, unsigned rate,
++                          double targetVolume,
++                          const spa_loudness_params_t *params);
++
++#endif
+--- /dev/null
++++ b/hook/audio/loudness_qsa.c
+@@ -0,0 +1,187 @@
++/* QSA mixer-volume reader for the CarPlay media sink. */
++#include "loudness_qsa.h"
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++
++typedef int (*spa_pcm_info_fn_t)(snd_pcm_t *, snd_pcm_info_t *);
++typedef int (*spa_pcm_channel_info_fn_t)(snd_pcm_t *,
++                                         snd_pcm_channel_info_t *);
++typedef int (*spa_mixer_open_fn_t)(snd_mixer_t **, int, int);
++typedef int (*spa_mixer_group_read_fn_t)(snd_mixer_t *,
++                                         snd_mixer_group_t *);
++typedef int (*spa_mixer_close_fn_t)(snd_mixer_t *);
++
++static spa_pcm_info_fn_t spa_pcm_info_call;
++static spa_pcm_channel_info_fn_t spa_pcm_channel_info_call;
++static spa_mixer_open_fn_t spa_mixer_open_call;
++static spa_mixer_group_read_fn_t spa_mixer_group_read_call;
++static spa_mixer_close_fn_t spa_mixer_close_call;
++
++static int spa_loudness_qsa_resolve(void)
++{
++    if (!spa_pcm_info_call)
++        spa_pcm_info_call = (spa_pcm_info_fn_t)dlsym(RTLD_NEXT, "snd_pcm_info");
++    if (!spa_pcm_channel_info_call)
++        spa_pcm_channel_info_call =
++            (spa_pcm_channel_info_fn_t)dlsym(RTLD_NEXT, "snd_pcm_channel_info");
++    if (!spa_mixer_open_call)
++        spa_mixer_open_call =
++            (spa_mixer_open_fn_t)dlsym(RTLD_NEXT, "snd_mixer_open");
++    if (!spa_mixer_group_read_call)
++        spa_mixer_group_read_call =
++            (spa_mixer_group_read_fn_t)dlsym(RTLD_NEXT,
++                                             "snd_mixer_group_read");
++    if (!spa_mixer_close_call)
++        spa_mixer_close_call =
++            (spa_mixer_close_fn_t)dlsym(RTLD_NEXT, "snd_mixer_close");
++    if (!spa_pcm_info_call || !spa_pcm_channel_info_call ||
++        !spa_mixer_open_call || !spa_mixer_group_read_call ||
++        !spa_mixer_close_call)
++        return -ENOSYS;
++    return 0;
++}
++
++static void spa_loudness_qsa_fail(spa_loudness_qsa_t *state,
++                                  uint64_t nowNs, int error,
++                                  uint64_t backoffMs)
++{
++    if (!state) return;
++    state->lastError = error;
++    state->attempts++;
++    state->retryAfterNs = nowNs + backoffMs * 1000000ull;
++}
++
++void spa_loudness_qsa_init(spa_loudness_qsa_t *state)
++{
++    if (!state) return;
++    memset(state, 0, sizeof(*state));
++}
++
++void spa_loudness_qsa_reset_backoff(spa_loudness_qsa_t *state)
++{
++    if (!state) return;
++    state->lastError = 0;
++    state->attempts = 0;
++    state->retryAfterNs = 0;
++}
++
++void spa_loudness_qsa_close(spa_loudness_qsa_t *state)
++{
++    if (!state) return;
++    if (state->mixer) {
++        if (!spa_mixer_close_call)
++            spa_mixer_close_call =
++                (spa_mixer_close_fn_t)dlsym(RTLD_NEXT, "snd_mixer_close");
++        if (spa_mixer_close_call)
++            (void)spa_mixer_close_call(state->mixer);
++    }
++    memset(state, 0, sizeof(*state));
++}
++
++int spa_loudness_qsa_read(spa_loudness_qsa_t *state, snd_pcm_t *handle,
++                          uint64_t nowNs, float *volume, int *muted,
++                          int *rawMin, int *rawMax, int *rawVolume,
++                          char *groupName, size_t groupNameSize)
++{
++    snd_pcm_info_t pcmInfo;
++    snd_pcm_channel_info_t channelInfo;
++    snd_mixer_group_t group;
++    int32_t raw = 0;
++    double normalized;
++    int result;
++
++    if (!state || !handle || !volume) return -EINVAL;
++    if (state->retryAfterNs && nowNs && nowNs < state->retryAfterNs)
++        return -EAGAIN;
++
++    result = spa_loudness_qsa_resolve();
++    if (result != 0) {
++        spa_loudness_qsa_fail(state, nowNs, result, 10000u);
++        return result;
++    }
++
++    memset(&pcmInfo, 0, sizeof(pcmInfo));
++    result = spa_pcm_info_call(handle, &pcmInfo);
++    if (result != 0) {
++        spa_loudness_qsa_fail(state, nowNs, result ? result : -EIO, 5000u);
++        return result ? result : -EIO;
++    }
++
++    memset(&channelInfo, 0, sizeof(channelInfo));
++    channelInfo.channel = SND_PCM_CHANNEL_PLAYBACK;
++    result = spa_pcm_channel_info_call(handle, &channelInfo);
++    if (result != 0) {
++        spa_loudness_qsa_fail(state, nowNs, result ? result : -EIO, 5000u);
++        return result ? result : -EIO;
++    }
++
++    if (state->mixer &&
++        (state->card != pcmInfo.card ||
++         state->device != channelInfo.mixer_device)) {
++        if (spa_mixer_close_call) (void)spa_mixer_close_call(state->mixer);
++        state->mixer = 0;
++    }
++    if (!state->mixer) {
++        result = spa_mixer_open_call(&state->mixer, pcmInfo.card,
++                                     channelInfo.mixer_device);
++        if (result != 0 || !state->mixer) {
++            state->mixer = 0;
++            spa_loudness_qsa_fail(state, nowNs,
++                                  result ? result : -EIO, 10000u);
++            return result ? result : -EIO;
++        }
++        state->card = pcmInfo.card;
++        state->device = channelInfo.mixer_device;
++    }
++
++    memset(&group, 0, sizeof(group));
++    group.gid = channelInfo.mixer_gid;
++    result = spa_mixer_group_read_call(state->mixer, &group);
++    if (result != 0) {
++        spa_loudness_qsa_fail(state, nowNs, result ? result : -EIO, 5000u);
++        return result ? result : -EIO;
++    }
++    if (!(group.caps & SND_MIXER_GRPCAP_VOLUME) || group.max <= group.min) {
++        spa_loudness_qsa_fail(state, nowNs, -ENOTSUP, 30000u);
++        return -ENOTSUP;
++    }
++
++    if ((group.channels & SND_MIXER_CHN_MASK_FRONT_LEFT) &&
++        (group.channels & SND_MIXER_CHN_MASK_FRONT_RIGHT))
++        raw = ((int32_t)group.volume.names.front_left +
++               (int32_t)group.volume.names.front_right) / 2;
++    else if (group.channels & SND_MIXER_CHN_MASK_FRONT_LEFT)
++        raw = (int32_t)group.volume.names.front_left;
++    else if (group.channels & SND_MIXER_CHN_MASK_FRONT_RIGHT)
++        raw = (int32_t)group.volume.names.front_right;
++    else
++        raw = (int32_t)group.volume.values[0];
++
++    normalized = ((double)raw - (double)group.min) /
++                 ((double)group.max - (double)group.min);
++    if (normalized < 0.0) normalized = 0.0;
++    if (normalized > 1.0) normalized = 1.0;
++
++    *volume = (float)normalized;
++    if (muted) *muted = group.mute != 0;
++    if (rawMin) *rawMin = group.min;
++    if (rawMax) *rawMax = group.max;
++    if (rawVolume) *rawVolume = (int)raw;
++    if (groupName && groupNameSize) {
++        const char *name = channelInfo.mixer_gid.name;
++        size_t n = 0;
++        size_t limit = sizeof(channelInfo.mixer_gid.name);
++
++        if (!name || !name[0]) name = "?";
++        while (n < limit && n + 1 < groupNameSize && name[n]) n++;
++        memcpy(groupName, name, n);
++        groupName[n] = 0;
++    }
++    state->lastError = 0;
++    state->attempts = 0;
++    state->retryAfterNs = 0;
++    return 0;
++}
+--- /dev/null
++++ b/hook/audio/loudness_qsa.h
+@@ -0,0 +1,39 @@
++/* QSA mixer-volume reader for the CarPlay media sink.
++ *
++ * QSA exposes the subchannel's mixer group through
++ * snd_pcm_channel_info_t.mixer_gid.  This reader opens the mixer for the
++ * PCM's card/mixer-device and returns the normalized group volume.  It is
++ * deliberately separate from loudness.c so the DSP stays host-testable.
++ */
++#ifndef SPA_LOUDNESS_QSA_H
++#define SPA_LOUDNESS_QSA_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/asoundlib.h>
++
++typedef struct {
++    snd_mixer_t *mixer;
++    int card;
++    int device;
++    int lastError;
++    int attempts;
++    uint64_t retryAfterNs;
++} spa_loudness_qsa_t;
++
++void spa_loudness_qsa_init(spa_loudness_qsa_t *state);
++void spa_loudness_qsa_reset_backoff(spa_loudness_qsa_t *state);
++void spa_loudness_qsa_close(spa_loudness_qsa_t *state);
++
++/* Read the current QSA subchannel volume.
++ *
++ * volume receives a normalized 0..1 value (0 = group min, 1 = group max).
++ * rawMin/rawMax/rawVolume are returned for diagnostics.  Returns 0 on
++ * success, or a negative errno.  A failure is retried later, not on every
++ * audio period. */
++int spa_loudness_qsa_read(spa_loudness_qsa_t *state, snd_pcm_t *handle,
++                          uint64_t nowNs, float *volume, int *muted,
++                          int *rawMin, int *rawMax, int *rawVolume,
++                          char *groupName, size_t groupNameSize);
++
++#endif
